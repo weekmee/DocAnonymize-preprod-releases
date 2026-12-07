@@ -1,0 +1,222 @@
+name: Mirror verified PREPROD installers (manual)
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify existing release or publish approved PREPROD
+        type: choice
+        options: [verify, publish]
+        default: verify
+        required: true
+      version:
+        description: Exact preproduction version
+        type: string
+        required: true
+      source_commit:
+        description: Exact common private source commit
+        type: string
+        required: true
+      mac_sha256:
+        description: Verified signed Mac installer SHA256
+        type: string
+        required: true
+      windows_sha256:
+        description: Verified signed Windows installer SHA256
+        type: string
+        required: true
+      confirmation:
+        description: Type PUBLIER-PREPROD
+        type: string
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: preprod-release-mirror
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MIRROR_MODE: ${{ inputs.mode }}
+      VERSION: ${{ inputs.version }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      MAC_SHA256: ${{ inputs.mac_sha256 }}
+      WINDOWS_SHA256: ${{ inputs.windows_sha256 }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+    steps:
+      - name: Verify approved PREPROD bytes and publish only identical assets
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          """Import exact, already approved PREPROD bytes into a binaries-only prerelease."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import tempfile
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          REPO = "weekmee/DocAnonymize-preprod-releases"
+          SITE = "https://dev.docanonymize.fr"
+          MAX = 2 * 1024**3
+          
+          
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+          
+          
+          def validate(env):
+              require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REPOSITORY_ID") == "1480724017", "Wrong repository")
+              require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("GITHUB_REF") == "refs/heads/main", "Manual main dispatch required")
+              require(env.get("GITHUB_ACTOR") == env.get("GITHUB_TRIGGERING_ACTOR") == "vincentreestart", "Wrong actor")
+              require(env.get("GITHUB_RUN_ATTEMPT") == "1", "Start a new run instead of rerunning")
+              require(env.get("CONFIRMATION") in ("PUBLIER-BETA-PREPROD", "PUBLIER-PREPROD"), "Explicit PREPROD confirmation required")
+              require(env.get("MIRROR_MODE", "publish") in ("verify", "publish"), "Invalid mirror mode")
+              version = env.get("VERSION", "")
+              require(re.fullmatch(r"\d+\.\d+\.\d+-(?:preprod|beta)\.[1-9]\d*", version), "Only preproduction versions are supported")
+              for key in ("MAC_SHA256", "WINDOWS_SHA256"):
+                  require(re.fullmatch(r"[a-f0-9]{64}", env.get(key, "")), "Invalid installer SHA256")
+              require(re.fullmatch(r"[a-f0-9]{40}", env.get("SOURCE_COMMIT", "")), "Invalid private source commit")
+              require(re.fullmatch(r"[1-9]\d*", env.get("GITHUB_RUN_ID", "")), "Invalid run ID")
+              return version
+          
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          
+          
+          class HTTP:
+              def __init__(self, token):
+                  self.token = token
+                  self.opener = urllib.request.build_opener(NoRedirect)
+          
+              def public_json(self, url):
+                  with self.opener.open(url, timeout=60) as response:
+                      data = response.read(65537)
+                  require(len(data) <= 65536, "Catalogue too large")
+                  return json.loads(data)
+          
+              def download(self, url, target, size, digest):
+                  h = hashlib.sha256()
+                  total = 0
+                  with self.opener.open(url, timeout=120) as response, target.open("wb") as stream:
+                      require(response.status == 200 and response.url == url, "Unexpected download response")
+                      while True:
+                          block = response.read(1024 * 1024)
+                          if not block:
+                              break
+                          total += len(block)
+                          require(total <= size, "Installer larger than approved")
+                          stream.write(block)
+                          h.update(block)
+                  require(total == size and h.hexdigest() == digest, "Installer bytes differ from approval")
+          
+              def request(self, method, url, body=None, file=None):
+                  headers = {"Authorization": "Bearer " + self.token, "Accept": "application/vnd.github+json", "User-Agent": "DocAnonymize-PREPROD"}
+                  stream = None
+                  try:
+                      if file is not None:
+                          stream = file.open("rb")
+                          data = stream
+                          headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(file.stat().st_size)})
+                      else:
+                          data = json.dumps(body).encode() if body is not None else None
+                          if data is not None:
+                              headers["Content-Type"] = "application/json"
+                      request = urllib.request.Request(url, data=data, method=method, headers=headers)
+                      with self.opener.open(request, timeout=300) as response:
+                          return json.load(response)
+                  finally:
+                      if stream:
+                          stream.close()
+          
+              def api(self, method, path, body=None):
+                  return self.request(method, "https://api.github.com/repos/" + REPO + path, body)
+          
+              def upload(self, release, target):
+                  base = release["upload_url"].split("{")[0]
+                  expected = f"https://uploads.github.com/repos/{REPO}/releases/{release['id']}/assets"
+                  require(base == expected, "Unexpected upload destination")
+                  return self.request("POST", base + "?" + urllib.parse.urlencode({"name": target.name}), file=target)
+          
+          
+          def check_asset(asset, target):
+              digest = hashlib.sha256(target.read_bytes()).hexdigest()
+              require(asset.get("name") == target.name and asset.get("state") == "uploaded", "Incomplete GitHub asset")
+              require(asset.get("size") == target.stat().st_size and asset.get("digest") == "sha256:" + digest, "GitHub asset digest mismatch")
+          
+          
+          def publish(env, root, client):
+              version = validate(env)
+              channel = "preprod" if "-preprod." in version else "beta"
+              catalogue = client.public_json(SITE + "/wp-json/docanonymize/v1/releases/" + channel)
+              require(catalogue.get("version") == version and catalogue.get("channel") == channel, "PREPROD catalogue/version mismatch")
+              files = {}
+              for platform, suffix, arch, key in (("mac", "mac-arm64.dmg", "arm64", "MAC_SHA256"), ("windows", "win-x64.exe", "x64", "WINDOWS_SHA256")):
+                  approved = catalogue.get("files", {}).get(platform, {})
+                  size = approved.get("size")
+                  require(type(size) is int and 1024 < size <= MAX and approved.get("sha256") == env[key], "Catalogue differs from signed candidates")
+                  target = root / f"DocAnonymize-{version}-{suffix}"
+                  source = SITE + f"/wp-content/uploads/docanonymize-releases/beta/{version}/Docanonymize-{'Preprod' if channel == 'preprod' else 'Beta'}-{version}-{suffix}"
+                  client.download(source, target, size, env[key])
+                  # Also check independently of the transport adapter.
+                  require(target.stat().st_size == size and hashlib.sha256(target.read_bytes()).hexdigest() == env[key], "Downloaded installer mismatch")
+                  with target.open("rb") as stream:
+                      magic = stream.read(2)
+                      stream.seek(-512, 2)
+                      tail = stream.read(4)
+                  require(magic == b"MZ" if platform == "windows" else tail == b"koly", "Invalid installer format")
+                  files[platform] = {"version": version, "architecture": arch, "filename": target.name, "size": size, "sha256": env[key], "url": f"https://github.com/{REPO}/releases/download/v{version}/{target.name}"}
+              notice = catalogue.get("updateNotice", {})
+              items = notice.get("items", [])
+              require(notice.get("version") == version and type(notice.get("display")) is bool and isinstance(notice.get("title"), str) and len(notice["title"]) <= 100, "Invalid release information")
+              require(isinstance(items, list) and len(items) <= 5 and all(isinstance(s, str) and len(s) <= 300 and not re.search(r"[<>]", s) for s in items), "Invalid release notes")
+              notice = {k: notice[k] for k in ("version", "display", "title", "items")}
+              manifest = {"version": version, "channel": channel, "environment": "preprod", "source_commit": env["SOURCE_COMMIT"], "integrated_updates": False, "update_mode": "manual", "files": files, "updateNotice": notice}
+              (root / "release-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+              (root / "SHA256SUMS.txt").write_text("".join(f"{f['sha256']}  {f['filename']}\n" for f in files.values()))
+              targets = [root / f["filename"] for f in files.values()] + [root / "release-manifest.json", root / "SHA256SUMS.txt"]
+              existing = client.api("GET", "/releases?per_page=100")
+              published = [r for r in existing if not r.get("draft", True) and r.get("tag_name") == "v" + version]
+              require(len(published) <= 1, "Ambiguous published release")
+              if published:
+                  require(published[0].get("prerelease") is True, "Existing release is not PREPROD")
+                  assets = client.api("GET", f"/releases/{published[0]['id']}/assets?per_page=100")
+                  for target in (targets[:2] if env.get("MIRROR_MODE") == "verify" else targets):
+                      matches = [a for a in assets if a.get("name") == target.name]
+                      require(len(matches) == 1, "Existing release differs; never overwrite")
+                      check_asset(matches[0], target)
+                  return {"version": version, "mode": env.get("MIRROR_MODE", "publish"), "already_published": True, "url": published[0]["html_url"], "production_touched": False}
+              require(env.get("MIRROR_MODE") != "verify", "Verification requires an existing published PREPROD release")
+              body = "Préproduction uniquement — licences et site de test.\n\n"
+              if notice["display"]:
+                  body += "Nouveautés de cette version :\n" + "".join("- " + s + "\n" for s in items) + "\n"
+              if channel == "preprod":
+                  body += "Depuis beta.8 : télécharger et installer cette première version Preprod manuellement ; l’ancienne application ne reconnaît pas encore le nouveau nom.\n\n"
+              body += "Mac Apple Silicon ARM64 et Windows x64, issus du même commit privé " + env["SOURCE_COMMIT"] + ".\n\nInstallateurs signés validés avant leur dépôt sur la préprod ; octets contrôlés par SHA-256 avant et après cet import. Installation manuelle. Voir release-manifest.json et SHA256SUMS.txt. Aucun code source de l’application ni secret de signature n’est publié ici.\n"
+              # Unique draft avoids modifying or deleting interrupted manual attempts.
+              release = client.api("POST", "/releases", {"tag_name": "staging-beta-" + version + "-" + env["GITHUB_RUN_ID"], "target_commitish": env["GITHUB_SHA"], "name": "DocAnonymize " + version + " — Préproduction", "body": body, "draft": True, "prerelease": True, "make_latest": "false"})
+              for target in targets:
+                  check_asset(client.upload(release, target), target)
+              result = client.api("PATCH", f"/releases/{release['id']}", {"tag_name": "v" + version, "draft": False, "prerelease": True, "make_latest": "false"})
+              require(result.get("draft") is False and result.get("prerelease") is True and result.get("tag_name") == "v" + version, "Publication not confirmed")
+              return {"version": version, "url": result["html_url"], "production_touched": False}
+          
+          
+          if __name__ == "__main__":
+              validate(os.environ)
+              with tempfile.TemporaryDirectory(prefix="preprod-release-") as temporary:
+                  result = publish(os.environ, Path(temporary), HTTP(os.environ["GH_TOKEN"]))
+              Path("publication-receipt.json").write_text(json.dumps(result, indent=2) + "\n")
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                      summary.write("PREPROD release verified: " + result["url"] + "\nNo PROD access or publication.\n")
+              print(json.dumps(result))
+          PYTHON
